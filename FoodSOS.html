@@ -911,6 +911,48 @@ document.addEventListener('input', e => {
 });
 document.addEventListener('change',e=>{if(e.target.id==='budget'){const prev=shoppingItems(ration());S.plan.overrides={};S.plan.portions={...DEFAULT_PORTIONS};syncChecked(prev);persist();render();if(S.ui.sheet)renderSheet()}});
 document.addEventListener('keydown', e => { if (e.key === 'Escape' && S.ui.sheet) { S.ui.sheet = false; renderSheet(); } });
+
+/* ---------- Local MCP bridge: receive a selected menu and build the cart ---------- */
+const MCP_BRIDGE_URL = 'http://127.0.0.1:43177/events';
+let mcpEventCursor = 0, mcpPollActive = false;
+function applyMcpScenario(scenario) {
+  if (!scenario || !Array.isArray(scenario.selectedMeals) || !scenario.selectedMeals.length) return;
+  const selected = scenario.selectedMeals.filter(meal => BY_ID[meal.id] && BY_ID[meal.id].mealType === meal.mealType);
+  if (!selected.length) return;
+  const prior = { settings: {...S.settings, equipment:[...S.settings.equipment], avoidAllergens:[...S.settings.avoidAllergens]}, plan:S.plan, checked:S.checked };
+  const budget = Math.max(1, Math.min(100000, Math.round(Number(scenario.budgetUah) || 1)));
+  S.settings.budget = budget;
+  S.settings.hasElectricity = Boolean(scenario.electricity);
+  S.settings.equipment = Array.isArray(scenario.equipment) ? scenario.equipment.filter(x => ['kettle','stove','microwave','none'].includes(x)) : ['none'];
+  S.plan = {overrides:Object.fromEntries(selected.map(meal => [meal.mealType,meal.id])),portions:{...DEFAULT_PORTIONS}};
+  S.checked = {};
+  const current = ration();
+  const allApplied = selected.every(meal => current.slots[meal.mealType]?.id === meal.id);
+  if (!allApplied) {
+    S.settings = prior.settings; S.plan = prior.plan; S.checked = prior.checked;
+    toast('warn', 'Не вдалося застосувати меню: перевір холодильник та обмеження в налаштуваннях.');
+    return;
+  }
+  S.metrics.plansGenerated++;
+  persist(); render(); go('shopping');
+  toast('ok', `Меню з MCP додано до кошика · ${selected.length} страв`);
+}
+async function pollMcpCart() {
+  if (mcpPollActive) return;
+  mcpPollActive = true;
+  try {
+    const response = await fetch(`${MCP_BRIDGE_URL}?after=${mcpEventCursor}`, {cache:'no-store'});
+    if (!response.ok) return;
+    const result = await response.json();
+    for (const event of result.events || []) {
+      if (Number(event.id) <= mcpEventCursor) continue;
+      mcpEventCursor = Number(event.id);
+      applyMcpScenario(event.scenario);
+    }
+  } catch { /* MCP is optional; the site keeps working when it is not running. */ }
+  finally { mcpPollActive = false; }
+}
+pollMcpCart(); window.setInterval(pollMcpCart, 1500);
 render();
 </script>
 </body>
