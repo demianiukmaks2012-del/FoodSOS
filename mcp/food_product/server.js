@@ -1,21 +1,18 @@
 'use strict';
 
 // Role 01 FoodSOS MCP server. It reads the same recipe catalog as the website.
-const fs = require('node:fs');
-const path = require('node:path');
+const recipes = require('../../assets/recipes.js');
 const readline = require('node:readline');
 const http = require('node:http');
-const siteHtml = fs.readFileSync(path.join(__dirname, '..', '..', 'index.html'), 'utf8');
-const catalogMatch = siteHtml.match(/const RECIPES = (\[.*?\]);\r?\nconst BY_ID/s);
-if (!catalogMatch) throw new Error('Не вдалося завантажити каталог рецептів із головного index.html.');
-const recipes = JSON.parse(catalogMatch[1]);
+const site = require('../../lib/site.js');
 const MEALS = ['breakfast', 'lunch', 'dinner', 'snack'];
 const MEAL_LABELS = { breakfast: 'Сніданок', lunch: 'Обід', dinner: 'Вечеря', snack: 'Перекус' };
 const EQUIPMENT = new Set(['none', 'kettle', 'stove', 'microwave']);
 const RESERVE_RATE = 0.06;
-const BRIDGE_PORT = Number(process.env.FOODSOS_BRIDGE_PORT) || 43177;
+let BRIDGE_PORT = Number(process.env.FOODSOS_BRIDGE_PORT) || 43177;
+let bridgeFailure = false;
 const bridgeEvents = [];
-let bridgeSequence = 0;
+let bridgeSequence = Date.now() * 1000;
 let lastBrowserPollAt = 0;
 const TOOLS = [
   {
@@ -98,21 +95,23 @@ function getMealScenario(args) {
 
 function publishScenario(scenario) {
   if (!scenario.selectedMeals.length) return { status: 'not-sent', message: 'Меню не сформовано, кошик не змінено.' };
+  if (bridgeFailure) return {status:'offline', message:'Локальний сервер недоступний. Кошик не змінено.'};
   const now = Date.now();
   while (bridgeEvents.length && now - bridgeEvents[0].createdAt > 10 * 60 * 1000) bridgeEvents.shift();
   const event = { id: ++bridgeSequence, createdAt: now, scenario };
   bridgeEvents.push(event);
   while (bridgeEvents.length > 12) bridgeEvents.shift();
   return lastBrowserPollAt > now - 15000
-    ? { status: 'sent', message: 'Сторінка FoodSOS підключена; меню передано в кошик.' }
-    : { status: 'waiting', message: 'Меню збережено на 10 хв. Відкрий FoodSOS у браузері, поки MCP працює, щоб воно потрапило в кошик.' };
+    ? { status: 'queued', message: 'Сайт підключений. Меню очікує отримання браузером.' }
+    : { status: 'waiting', message: 'Меню збережено на 10 хв. Відкрий http://127.0.0.1:' + BRIDGE_PORT + ' у браузері, поки MCP працює, щоб воно потрапило в кошик.' };
 }
 
 function startBrowserBridge() {
-  const allowedOrigin = origin => /^https:\/\/(?:foodsos(?:-2)?\.vercel\.app|foodsos-2-[a-z0-9-]+-food-sos\.vercel\.app)$/.test(origin || '')
-    || /^http:\/\/(?:localhost|127\.0\.0\.1):\d+$/.test(origin || '');
+  const allowedOrigin = origin => ['https://foodsos-2.vercel.app', 'http://localhost:4173', 'http://127.0.0.1:4173', 'http://127.0.0.1:'+BRIDGE_PORT].includes(origin);
   const server = http.createServer((req, res) => {
-    const origin = req.headers.origin || '';
+    if (req.headers.host !== '127.0.0.1:'+BRIDGE_PORT) { res.writeHead(403); return res.end(); }
+    if (!/^\/(events|health)(\?|$)/.test(req.url)) return site(req,res);
+    const origin = req.headers.origin || (req.headers['sec-fetch-site'] === 'same-origin' ? 'http://'+req.headers.host : '');
     if (!allowedOrigin(origin)) { res.writeHead(403); return res.end(); }
     res.setHeader('Access-Control-Allow-Origin', origin);
     res.setHeader('Vary', 'Origin');
@@ -125,15 +124,28 @@ function startBrowserBridge() {
     }
     const url = new URL(req.url, 'http://127.0.0.1');
     if (req.method !== 'GET' || !['/health', '/events'].includes(url.pathname)) { res.writeHead(404); return res.end(); }
-    lastBrowserPollAt = Date.now();
+    if (url.pathname === '/events') lastBrowserPollAt = Date.now();
     const payload = url.pathname === '/health'
       ? { ok: true, service: 'food_product' }
-      : { events: bridgeEvents.filter(event => event.id > (Number(url.searchParams.get('after')) || 0)) };
+      : { events: bridgeEvents.filter(event => event.createdAt > Date.now()-600000 && event.id > (Number(url.searchParams.get('after')) || 0)) };
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
     res.end(JSON.stringify(payload));
   });
-  server.on('error', error => process.stderr.write(`FoodSOS browser bridge unavailable: ${error.message}\n`));
-  server.listen(BRIDGE_PORT, '127.0.0.1', () => process.stderr.write(`FoodSOS browser bridge listening on http://127.0.0.1:${BRIDGE_PORT}\n`));
+  let retried = false;
+  server.on('error', error => {
+    if (!retried && error.code === 'EADDRINUSE') {
+      // A second Codex session needs its own isolated cart.
+      retried = true;
+      return server.listen(0,'127.0.0.1');
+    }
+    bridgeFailure = true;
+    process.stderr.write(`FoodSOS bridge unavailable: ${error.message}\n`);
+  });
+  server.on('listening', () => {
+    BRIDGE_PORT = server.address().port;
+    process.stderr.write(`FoodSOS listening on http://127.0.0.1:${BRIDGE_PORT}\n`);
+  });
+  server.listen(BRIDGE_PORT,'127.0.0.1');
   return server;
 }
 
@@ -156,7 +168,7 @@ function send(message) { process.stdout.write(`${JSON.stringify(message)}\n`); }
 function handleMessage(message) {
   const { id, method, params = {} } = message;
   if (method === 'notifications/initialized' || method === 'notifications/cancelled') return;
-  if (method === 'initialize') return send({ jsonrpc: '2.0', id, result: { protocolVersion: '2025-11-25', capabilities: { tools: { listChanged: false } }, serverInfo: { name: 'food_product', version: '1.0.0' } } });
+  if (method === 'initialize') return send({ jsonrpc: '2.0', id, result: { protocolVersion: ['2024-11-05','2025-03-26','2025-06-18','2025-11-25'].includes(params.protocolVersion) ? params.protocolVersion : '2025-11-25', capabilities: { tools: { listChanged: false } }, serverInfo: { name: 'food_product', version: '1.0.0' } } });
   if (method === 'ping') return send({ jsonrpc: '2.0', id, result: {} });
   if (method === 'tools/list') return send({ jsonrpc: '2.0', id, result: { tools: TOOLS } });
   if (method === 'tools/call') {
@@ -169,8 +181,9 @@ function handleMessage(message) {
 }
 
 function main() {
-  startBrowserBridge();
+  const bridge = startBrowserBridge();
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+  rl.once('close', () => bridge.close());
   rl.on('line', line => {
     try { handleMessage(JSON.parse(line)); }
     catch (error) { send({ jsonrpc: '2.0', id: null, error: { code: -32700, message: `Parse error: ${error.message}` } }); }
